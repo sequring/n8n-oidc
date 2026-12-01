@@ -313,7 +313,9 @@ function resolveN8nServices() {
   const { OwnershipService } = require(N8N_OWNERSHIP_SERVICE_PATH);
   const db = require(N8N_DB_PATH);
 
-  const repo = Container.get(db.PersonRepository || db.UserRepository);
+  // 2.46 already exports a PersonRepository, but without these methods.
+  const person = db.PersonRepository && Container.get(db.PersonRepository);
+  const repo = person?.createPersonWithProject ? person : Container.get(db.UserRepository);
   const create = repo.createPersonWithProject || repo.createUserWithProject;
   const ownership = Container.get(OwnershipService);
   for (const [name, fn] of [
