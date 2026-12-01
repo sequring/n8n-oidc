@@ -270,36 +270,6 @@ function getCookieSecret(context) {
 }
 
 /**
- * Create the n8n auth cookie using n8n's JwtService
- * @param {object} user
- * @param {object} jwtService - n8n's JwtService instance
- * @returns {string}
- */
-function createAuthToken(user, jwtService) {
-  // n8n's JWT contains: { id, hash, browserId?, usedMfa? }
-  const payload = {
-    id: user.id,
-    hash: createUserHash(user),
-    usedMfa: false,
-  };
-
-  return jwtService.sign(payload, { expiresIn: '7d' });
-}
-
-/**
- * Create user hash for JWT (mimics n8n's AuthService.createJWTHash)
- * @param {object} user
- * @returns {string}
- */
-function createUserHash(user) {
-  const payload = [user.email, user.password || ''];
-  if (user.mfaEnabled && user.mfaSecret) {
-    payload.push(user.mfaSecret.substring(0, 3));
-  }
-  return crypto.createHash('sha256').update(payload.join(':')).digest('base64').substring(0, 10);
-}
-
-/**
  * Check if email is valid
  * @param {string} email
  * @returns {boolean}
@@ -309,9 +279,61 @@ function isValidEmail(email) {
   return emailRegex.test(email);
 }
 
-// n8n module paths (specific to the Docker image)
-const N8N_DI_PATH = '/usr/local/lib/node_modules/n8n/node_modules/@n8n/di';
-const N8N_JWT_SERVICE_PATH = '/usr/local/lib/node_modules/n8n/dist/services/jwt.service.js';
+// n8n module paths (specific to the Docker image). These are the upgrade risk:
+// re-check both against the target image before moving the n8n pin. 2.45.x
+// deleted dist/services/jwt.service.js, which the previous version of this hook
+// required, and n8n exited at startup.
+//
+// The session cookie is issued by n8n's own AuthService.issueCookie rather than
+// signed here. That keeps the JWT payload, the user hash (n8n hashes the whole
+// MFA secret; a copy of it here had drifted) and the cookie flags in step with
+// whatever n8n expects on its next release.
+//
+// Users are looked up and created through n8n's own repositories, not the
+// `dbCollections.User` handed to hooks: n8n 2.47 swapped that for a bare table
+// without `createUserWithProject`. n8n 3.x renamed UserRepository to
+// PersonRepository (createPersonWithProject); both are resolved from @n8n/db.
+// The instance owner is claimed with OwnershipService.setupOwner, the same call
+// n8n's /owner/setup makes, because every n8n database starts with an
+// email-less "shell" owner row.
+const N8N_ROOT = '/usr/local/lib/node_modules/n8n';
+const N8N_DI_PATH = N8N_ROOT + '/node_modules/@n8n/di';
+const N8N_DB_PATH = N8N_ROOT + '/node_modules/@n8n/db';
+const N8N_AUTH_SERVICE_PATH = N8N_ROOT + '/dist/auth/auth.service.js';
+const N8N_OWNERSHIP_SERVICE_PATH = N8N_ROOT + '/dist/services/ownership.service.js';
+
+/**
+ * Resolve n8n internals once at startup, so an incompatible n8n fails loudly
+ * in n8n.ready instead of on the first login.
+ * @returns {{ authService: object, findUser: Function, createUser: Function, ownership: object }}
+ */
+function resolveN8nServices() {
+  const { Container } = require(N8N_DI_PATH);
+  const { AuthService } = require(N8N_AUTH_SERVICE_PATH);
+  const { OwnershipService } = require(N8N_OWNERSHIP_SERVICE_PATH);
+  const db = require(N8N_DB_PATH);
+
+  // 2.46 already exports a PersonRepository, but without these methods.
+  const person = db.PersonRepository && Container.get(db.PersonRepository);
+  const repo = person?.createPersonWithProject ? person : Container.get(db.UserRepository);
+  const create = repo.createPersonWithProject || repo.createUserWithProject;
+  const ownership = Container.get(OwnershipService);
+  for (const [name, fn] of [
+    ['findByEmailWithRole', repo.findByEmailWithRole],
+    ['create*WithProject', create],
+    ['OwnershipService.hasInstanceOwner', ownership.hasInstanceOwner],
+    ['OwnershipService.setupOwner', ownership.setupOwner],
+  ]) {
+    if (typeof fn !== 'function') throw new Error(`n8n internals changed: ${name} not found`);
+  }
+
+  return {
+    authService: Container.get(AuthService),
+    findUser: (email) => repo.findByEmailWithRole(email),
+    createUser: async (data) => (await create.call(repo, data)).user,
+    ownership,
+  };
+}
 
 // Export the hooks
 module.exports = {
@@ -330,10 +352,7 @@ module.exports = {
 
         console.log('[OIDC Hook] Initializing OIDC authentication...');
 
-        // Get n8n's JwtService from the DI container
-        const { Container } = require(N8N_DI_PATH);
-        const { JwtService } = require(N8N_JWT_SERVICE_PATH);
-        const jwtService = Container.get(JwtService);
+        const { authService, findUser, createUser, ownership } = resolveN8nServices();
 
         const { app } = server;
         const cookieSecret = getCookieSecret();
@@ -344,13 +363,6 @@ module.exports = {
           secure: process.env.N8N_PROTOCOL === 'https',
           sameSite: 'lax',
           maxAge: 15 * 60 * 1000, // 15 minutes
-        };
-
-        const authCookieOptions = {
-          httpOnly: true,
-          secure: process.env.N8N_PROTOCOL === 'https',
-          sameSite: 'lax',
-          maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
         };
 
         /**
@@ -453,42 +465,36 @@ module.exports = {
             }
 
             // Find or create user in n8n database
-            const { User, Settings, Credentials, Workflow } = this.dbCollections;
-
-            // Try to find existing user by email
-            let user = await User.findOne({
-              where: { email: userInfo.email },
-              relations: ['role'],
-            });
+            const email = userInfo.email.toLowerCase();
+            let user = await findUser(email);
 
             if (!user) {
-              // Check if this is the first user (should be owner)
-              const userCount = await User.count();
-
               const userData = {
-                email: userInfo.email,
+                email,
                 firstName: userInfo.given_name || userInfo.name?.split(' ')[0] || 'User',
                 lastName: userInfo.family_name || userInfo.name?.split(' ').slice(1).join(' ') || '',
                 password: crypto.randomBytes(32).toString('hex'), // Random password, can't be used
-                role: { slug: userCount === 0 ? 'global:owner' : 'global:member' },
               };
 
-              // Use createUserWithProject to create both user and personal project
-              const result = await User.createUserWithProject(userData);
-              user = result.user;
-
-              console.log(`[OIDC Hook] Created ${userCount === 0 ? 'owner' : 'member'} user with personal project: ${userInfo.email}`);
+              if (!(await ownership.hasInstanceOwner())) {
+                // First login on a fresh instance claims the shell owner row.
+                // setupOwner returns it with the role relation loaded.
+                user = await ownership.setupOwner(userData);
+                console.log(`[OIDC Hook] Claimed instance owner: ${email}`);
+              } else {
+                user = await createUser({ ...userData, role: { slug: 'global:member' } });
+                console.log(`[OIDC Hook] Created member user with personal project: ${email}`);
+              }
             }
 
             if (!user) {
               return res.redirect('/signin?error=' + encodeURIComponent('Failed to create or find user'));
             }
 
-            // Create auth token using n8n's JwtService
-            const authToken = createAuthToken(user, jwtService);
-
-            // Set the n8n auth cookie
-            res.cookie('n8n-auth', authToken, authCookieOptions);
+            // Issue the session cookie with n8n's own AuthService. usedMfa is
+            // false: the IdP did the authentication, and n8n's MFA gate does
+            // not apply to a user who never presented a local credential.
+            authService.issueCookie(res, user, false);
 
             // Redirect to home
             res.redirect('/');
