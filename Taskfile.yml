@@ -3,7 +3,7 @@
 version: '3'
 
 vars:
-  N8N_VERSION: 2.1.1
+  N8N_VERSION: 3.5.0
 
 tasks:
   get-n8n:

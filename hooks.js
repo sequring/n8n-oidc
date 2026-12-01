@@ -288,8 +288,50 @@ function isValidEmail(email) {
 // signed here. That keeps the JWT payload, the user hash (n8n hashes the whole
 // MFA secret; a copy of it here had drifted) and the cookie flags in step with
 // whatever n8n expects on its next release.
-const N8N_DI_PATH = '/usr/local/lib/node_modules/n8n/node_modules/@n8n/di';
-const N8N_AUTH_SERVICE_PATH = '/usr/local/lib/node_modules/n8n/dist/auth/auth.service.js';
+//
+// Users are looked up and created through n8n's own repositories, not the
+// `dbCollections.User` handed to hooks: n8n 2.47 swapped that for a bare table
+// without `createUserWithProject`. n8n 3.x renamed UserRepository to
+// PersonRepository (createPersonWithProject); both are resolved from @n8n/db.
+// The instance owner is claimed with OwnershipService.setupOwner, the same call
+// n8n's /owner/setup makes, because every n8n database starts with an
+// email-less "shell" owner row.
+const N8N_ROOT = '/usr/local/lib/node_modules/n8n';
+const N8N_DI_PATH = N8N_ROOT + '/node_modules/@n8n/di';
+const N8N_DB_PATH = N8N_ROOT + '/node_modules/@n8n/db';
+const N8N_AUTH_SERVICE_PATH = N8N_ROOT + '/dist/auth/auth.service.js';
+const N8N_OWNERSHIP_SERVICE_PATH = N8N_ROOT + '/dist/services/ownership.service.js';
+
+/**
+ * Resolve n8n internals once at startup, so an incompatible n8n fails loudly
+ * in n8n.ready instead of on the first login.
+ * @returns {{ authService: object, findUser: Function, createUser: Function, ownership: object }}
+ */
+function resolveN8nServices() {
+  const { Container } = require(N8N_DI_PATH);
+  const { AuthService } = require(N8N_AUTH_SERVICE_PATH);
+  const { OwnershipService } = require(N8N_OWNERSHIP_SERVICE_PATH);
+  const db = require(N8N_DB_PATH);
+
+  const repo = Container.get(db.PersonRepository || db.UserRepository);
+  const create = repo.createPersonWithProject || repo.createUserWithProject;
+  const ownership = Container.get(OwnershipService);
+  for (const [name, fn] of [
+    ['findByEmailWithRole', repo.findByEmailWithRole],
+    ['create*WithProject', create],
+    ['OwnershipService.hasInstanceOwner', ownership.hasInstanceOwner],
+    ['OwnershipService.setupOwner', ownership.setupOwner],
+  ]) {
+    if (typeof fn !== 'function') throw new Error(`n8n internals changed: ${name} not found`);
+  }
+
+  return {
+    authService: Container.get(AuthService),
+    findUser: (email) => repo.findByEmailWithRole(email),
+    createUser: async (data) => (await create.call(repo, data)).user,
+    ownership,
+  };
+}
 
 // Export the hooks
 module.exports = {
@@ -308,10 +350,7 @@ module.exports = {
 
         console.log('[OIDC Hook] Initializing OIDC authentication...');
 
-        // Get n8n's AuthService from the DI container
-        const { Container } = require(N8N_DI_PATH);
-        const { AuthService } = require(N8N_AUTH_SERVICE_PATH);
-        const authService = Container.get(AuthService);
+        const { authService, findUser, createUser, ownership } = resolveN8nServices();
 
         const { app } = server;
         const cookieSecret = getCookieSecret();
@@ -424,31 +463,26 @@ module.exports = {
             }
 
             // Find or create user in n8n database
-            const { User, Settings, Credentials, Workflow } = this.dbCollections;
-
-            // Try to find existing user by email
-            let user = await User.findOne({
-              where: { email: userInfo.email },
-              relations: ['role'],
-            });
+            const email = userInfo.email.toLowerCase();
+            let user = await findUser(email);
 
             if (!user) {
-              // Check if this is the first user (should be owner)
-              const userCount = await User.count();
-
               const userData = {
-                email: userInfo.email,
+                email,
                 firstName: userInfo.given_name || userInfo.name?.split(' ')[0] || 'User',
                 lastName: userInfo.family_name || userInfo.name?.split(' ').slice(1).join(' ') || '',
                 password: crypto.randomBytes(32).toString('hex'), // Random password, can't be used
-                role: { slug: userCount === 0 ? 'global:owner' : 'global:member' },
               };
 
-              // Use createUserWithProject to create both user and personal project
-              const result = await User.createUserWithProject(userData);
-              user = result.user;
-
-              console.log(`[OIDC Hook] Created ${userCount === 0 ? 'owner' : 'member'} user with personal project: ${userInfo.email}`);
+              if (!(await ownership.hasInstanceOwner())) {
+                // First login on a fresh instance claims the shell owner row.
+                // setupOwner returns it with the role relation loaded.
+                user = await ownership.setupOwner(userData);
+                console.log(`[OIDC Hook] Claimed instance owner: ${email}`);
+              } else {
+                user = await createUser({ ...userData, role: { slug: 'global:member' } });
+                console.log(`[OIDC Hook] Created member user with personal project: ${email}`);
+              }
             }
 
             if (!user) {

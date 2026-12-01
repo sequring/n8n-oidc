@@ -2,11 +2,28 @@
 
 This project enables OpenID Connect (OIDC) authentication for [n8n](https://n8n.io/) without requiring an enterprise license. It uses n8n's external hooks system to inject OIDC support at runtime.
 
+This is the [sequring](https://github.com/sequring) fork of [cweagans/n8n-oidc](https://github.com/cweagans/n8n-oidc)
+by Cameron Eagans. It builds on upstream PR [#15](https://github.com/cweagans/n8n-oidc/pull/15)
+(session cookie via n8n's `AuthService`) and adds n8n 3.x support, owner claiming on a fresh
+instance, and CI that runs a real login round-trip against n8n images.
+
+## Supported n8n versions
+
+| n8n | Status |
+|-----|--------|
+| 3.5.0 | pinned in `docker-compose.yml`, tested in CI on every push/PR |
+| 3.4.1 | tested in CI on every push/PR |
+| 2.46.7 | tested in CI on every push/PR (last 2.x line before n8n changed the user tables handed to hooks) |
+| `latest` | tested weekly; a failure opens an issue in this repo |
+
+Versions outside this list may work, but `hooks.js` uses n8n internals that move between
+minor releases: run `test/run.sh <version>` before you move your pin.
+
 ## Features
 
 - Standard OIDC authorization code flow
 - Automatic user provisioning (Just-In-Time)
-- First user is automatically assigned the owner role
+- The first SSO login on a fresh instance claims the instance owner (n8n's own `OwnershipService.setupOwner`); later users become members
 - Frontend customization to display an SSO login button
 - Fallback to email/password login via `?showLogin=true`
 
@@ -65,18 +82,40 @@ Restart n8n to pick up the environment var changes + the new hooks.js.
 |----------|---------|-------------|
 | `OIDC_SCOPES` | `openid email profile` | Space-separated list of OIDC scopes |
 
+`N8N_ENCRYPTION_KEY` should be set explicitly (n8n needs it anyway when `~/.n8n` is not persistent);
+the hook also derives its state-cookie signing secret from it. Behind a TLS-terminating proxy set
+`N8N_PROTOCOL=https`, `N8N_HOST` and `N8N_PROXY_HOPS`.
+
+## Callback path
+
+The hook serves `GET /auth/oidc/login` and `GET /auth/oidc/callback`. Register exactly
+`https://<your-n8n-host>/auth/oidc/callback` as the redirect URI (strict match) with your provider.
+
 ## Testing against an n8n version
 
 `hooks.js` reaches into n8n's internals (the DI container and `AuthService`), and n8n moves those
 between minor releases, so check a new version before you move your pin:
 
 ```bash
-test/run.sh 2.45.7          # any number of versions; needs podman
+test/run.sh                 # the version pinned in docker-compose.yml
+test/run.sh 3.5.0 latest    # any number of versions; needs podman or docker (ENGINE=docker)
 ```
 
-It starts the real `ghcr.io/n8n-io/n8n` image with the hook loaded, a fake OIDC provider and a
-throwaway SQLite database, then checks that the login redirects, the callback issues a session
-cookie, and n8n accepts that cookie. It touches no real identity provider.
+It starts the real `docker.n8n.io/n8nio/n8n` image with the hook loaded, a fake OIDC provider and
+a throwaway SQLite database, then checks that the login redirects, the callback issues a session
+cookie, n8n accepts that cookie, the first user is the instance owner and the second a member, and
+the frontend hook script is served. It touches no real identity provider.
+`.github/workflows/test.yml` runs it in CI.
+
+## Deploying on Kubernetes without secret mounts
+
+Some PaaS layers (e.g. Kubero) render only plain env values into the pod spec. To keep the OIDC
+client secret and `N8N_ENCRYPTION_KEY` out of that spec, run the stock n8n image with a small
+bootstrap as the container command: it reads a Secret and a ConfigMap holding `hooks.js` through
+the Kubernetes API with the pod's ServiceAccount (a Role limited to those two objects), exports the
+Secret's keys as env, writes `hooks.js` to a writable path, then starts n8n in-process via
+`/usr/local/lib/node_modules/n8n/bin/n8n start`. Pin the n8n image to a version from the table
+above and the ConfigMap to a release tag of this repo.
 
 ## How It Works
 
@@ -119,4 +158,4 @@ https://your-n8n-domain.com/signin?showLogin=true
 
 ## License
 
-MIT License. See [LICENSE.md](LICENSE.md) for details.
+MIT License. See [LICENSE.md](LICENSE.md) for details. Original work (c) 2025 Cameron Eagans.

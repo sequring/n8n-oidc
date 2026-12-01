@@ -1,0 +1,58 @@
+name: test
+
+# Runs the real OIDC round-trip (test/run.sh) against n8n images.
+# - push / PR: the version pinned in docker-compose.yml plus the other
+#   versions we claim to support.
+# - weekly: n8nio/n8n:latest, so an n8n release that breaks the hook shows up
+#   as a red run and an open issue before anyone bumps the pin.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: n8n versions to test, space separated
+        default: latest
+
+permissions:
+  contents: read
+
+jobs:
+  supported:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # "pinned" = the tag in docker-compose.yml
+        version: [pinned, 3.4.1, 2.46.7]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: OIDC round-trip on n8n ${{ matrix.version }}
+        run: ENGINE=docker test/run.sh ${{ matrix.version != 'pinned' && matrix.version || '' }}
+
+  latest:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: OIDC round-trip on n8n ${{ inputs.versions || 'latest' }}
+        run: ENGINE=docker test/run.sh ${{ inputs.versions || 'latest' }} 2>&1 | tee result.txt  # default bash shell runs with pipefail
+      - name: Open an issue when n8n broke the hook
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="n8n latest breaks the OIDC hook"
+          if [ -z "$(gh issue list --state open --search "$title in:title" --json number --jq '.[].number')" ]; then
+            { echo "Scheduled run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+              echo; echo '```'; cat result.txt; echo '```'; } > body.md
+            gh issue create --title "$title" --body-file body.md
+          fi
